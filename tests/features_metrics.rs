@@ -21,3 +21,10 @@ fn p()->Predictions{
     assert!(partition("a\na\n").is_err());assert!(partition("../a").is_err());let mut seen=vec![];
     visit_graphs(br#"[["a",{"x":1}],["b",{"x":2}]]"#.as_slice(),|name,_|{seen.push(name);Ok(())}).unwrap();assert_eq!(seen,vec!["a","b"]);
 }
+
+#[test] fn original_graph_boolean_channels() {
+    let mut v=serde_json::json!({"graph":{"num_nodes":2,"edges":[[0,1],[1,0]]},"graph_face_attr":vec![vec![0.;10];2],"graph_edge_attr":vec![vec![0.;12];2],"graph_face_grid":vec![vec![vec![vec![0.;5];5];7];2]});
+    v["graph_face_attr"][0][0]=true.into();v["graph_edge_attr"][1][0]=false.into();v["graph_face_grid"][0][6][0][0]=true.into();
+    let g=aag_rs::GraphInput::from_upstream_json(&v.to_string(),vec![4,8]).unwrap();
+    assert_eq!(g.face_attr[0][0],1.0);assert_eq!(g.edge_attr[1][0],0.0);assert_eq!(g.face_grid[0][150],1.0);
+}

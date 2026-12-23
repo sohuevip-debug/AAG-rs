@@ -61,15 +61,17 @@ jobs:
         run: |
           mkdir -p reports
           python tests/oracle/corpus.py upstream real-sample real-sample/partition.txt sample reference.jsonl
+          set +e
           target/release/aag-eval upstream/weights/weight_on_MFInstseg.pth real-sample real-sample/partition.txt sample reports/sample.json reference.jsonl
+          status=$?
           cat reports/sample.json
+          exit $status
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: step-sample
           path: reports/
   official-corpus:
-    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
@@ -101,8 +103,13 @@ jobs:
           mkdir -p reports
           for tier in 100 1000 all; do
             python tests/oracle/corpus.py upstream mfinstseg upstream/MFInstseg_partition/test.txt "$tier" reference.jsonl
+            set +e
             target/release/aag-eval upstream/weights/weight_on_MFInstseg.pth mfinstseg upstream/MFInstseg_partition/test.txt "$tier" "reports/$tier.json" reference.jsonl
+            status=$?
+            set -e
+            python -c 'import json,sys; x=json.load(open(sys.argv[1])); print({k:x[k] for k in ("requested","evaluated","parity","parity_gate_passed")}); print("failures",x["failures"][:5],"missing",x["missing"][:5])' "reports/$tier.json"
             rm reference.jsonl
+            test "$status" = 0
           done
       - uses: actions/upload-artifact@v4
         if: always()

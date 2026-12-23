@@ -38,11 +38,15 @@ impl GraphInput {
         #[derive(Deserialize)]
         struct Adjacency { num_nodes: usize, edges: [Vec<usize>; 2] }
         #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Scalar { Number(f32), Boolean(bool) }
+        impl Scalar {fn as_f32(self)->f32{match self{Self::Number(x)=>x,Self::Boolean(x)=>if x{1.0}else{0.0}}}}
+        #[derive(Deserialize)]
         struct Raw {
             graph: Adjacency,
-            graph_face_attr: Vec<[f32; FACE_ATTRS]>,
-            graph_edge_attr: Vec<[f32; EDGE_ATTRS]>,
-            graph_face_grid: Vec<Vec<Vec<Vec<f32>>>>,
+            graph_face_attr: Vec<[Scalar; FACE_ATTRS]>,
+            graph_edge_attr: Vec<[Scalar; EDGE_ATTRS]>,
+            graph_face_grid: Vec<Vec<Vec<Vec<Scalar>>>>,
         }
         let raw: Raw = serde_json::from_str(json).context("upstream graph JSON")?;
         ensure!(raw.graph.num_nodes == face_ids.len(), "source face ID count mismatch");
@@ -50,8 +54,8 @@ impl GraphInput {
         let [edge_src, edge_dst] = raw.graph.edges;
         let input = Self {
             face_ids, edge_src, edge_dst,
-            face_attr: raw.graph_face_attr, edge_attr: raw.graph_edge_attr,
-            face_grid: raw.graph_face_grid.into_iter().map(|g| g.into_iter().flatten().flatten().collect()).collect(),
+            face_attr: raw.graph_face_attr.into_iter().map(|r|r.map(Scalar::as_f32)).collect(), edge_attr: raw.graph_edge_attr.into_iter().map(|r|r.map(Scalar::as_f32)).collect(),
+            face_grid: raw.graph_face_grid.into_iter().map(|g| g.into_iter().flatten().flatten().map(Scalar::as_f32).collect()).collect(),
         };
         input.validate()?;
         Ok(input)
