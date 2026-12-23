@@ -48,7 +48,7 @@ jobs:
       - name: Extract one original STEP/label fixture
         shell: bash -el {0}
         run: |
-          pip install "git+https://github.com/AutodeskAILab/occwl.git@f3731ce6198fcad449035cbda46b7f408baf2a80"
+          pip install pydeprecate==0.3.2 "git+https://github.com/AutodeskAILab/occwl.git@f3731ce6198fcad449035cbda46b7f408baf2a80"
           python tests/oracle/extract_sample.py upstream real-sample
       - name: Install reference model dependencies
         shell: bash -el {0}
@@ -69,6 +69,7 @@ jobs:
           name: step-sample
           path: reports/
   official-corpus:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
