@@ -9,7 +9,7 @@ Rust-native CPU inference port of [AAGNet](https://github.com/whjdark/AAGNet), p
 - Original preprocessing statistics; std < 1e-8 replaced by one. Geometry must be scaled before extraction, not by this crate.
 - CNN grid encoding, attribute encoding, incoming PNA sum/max, graph normalization, residual scales, shared second/third block, local/global fusion, semantic/instance/bottom logits.
 - Preserve upstream positional MLP argument behavior (ReLU plus post-norm in NodeMPNN); dropout disabled in evaluation.
-- CPU F32 only. No batching or CAD extraction in this phase. Instance output quadratic; safety cap 4096 faces. Full MFInstSeg class mapping is verified against upstream generator and feature metric script.
+- CPU F32 only. No batching or CAD extraction in this phase. Dense instance output remains quadratic and capped at 4096 faces; streaming feature output supports up to 32768 faces (policy cap; benchmarks cover up to 16384). Full MFInstSeg class mapping is verified against upstream generator and feature metric script.
 
 ## Build and verify
 
@@ -22,7 +22,7 @@ cargo test --test checkpoint -- --ignored
 cargo run --release --bin aag-infer -- "$AAGNET_CHECKPOINT" graph.json
 ```
 
-Original checkpoint Git blob: `cba2f05c35b83e89c757f7a7797f10de0a821355`. Do not download untrusted checkpoints. Weights are obtained from the original repository, not redistributed here.
+Pinned `.pth` via `Model::load_pretrained` enforces byte size and Git blob digest. Original checkpoint Git blob: `cba2f05c35b83e89c757f7a7797f10de0a821355`. Do not download untrusted checkpoints. Weights are obtained from the original repository, not redistributed here.
 
 `graph.json` uses GraphInput from src/graph.rs: face_ids, face_attr, edge_src, edge_dst, edge_attr, face_grid (each row flattened in channel-first order). For original extractor JSON use GraphInput::from_upstream_json with independently supplied face IDs.
 
@@ -37,7 +37,7 @@ MIT: original source copyright retained in LICENSE. Upstream model and dataset a
 
 ## Corpus regression (phase 1 continuation)
 
-The Rust evaluator streams official `aag/graphs.json` ([sample ID, graph] array), joins original `labels/<id>.json`, and uses original `MFInstseg_partition/test.txt`. Dataset row IDs are local indices, not CAD topology IDs. It rejects missing, invalid, duplicate and inconsistent samples rather than silently reducing the denominator.
+The Rust evaluator streams official `aag/graphs.json` ([sample ID, graph] array), joins original `labels/<id>.json`, and uses original `MFInstseg_partition/test.txt`. Dataset row IDs are local indices, not CAD topology IDs. It rejects missing, invalid and duplicate samples rather than silently reducing the denominator. Noncanonical instance labels are interpreted exactly as the original parser_label, raw pair labels preserved and audit records emitted.
 
 ```sh
 cargo build --release --bins
@@ -49,6 +49,19 @@ target/release/aag-eval upstream/weights/weight_on_MFInstseg.pth data upstream/M
 target/release/aag-bench upstream/weights/weight_on_MFInstseg.pth 4096
 ```
 
-Report: semantic class precision/recall/F1/IoU (25 classes), recognition count and exact instance localization (24 classes), greedy matched face IoU with unmatched GT counted as zero, pair and bottom scores, original model metrics and logits/decision parity, missing/failed samples. Undefined metrics use null rather than upstream's artificial perfect score for absent classes. The upstream postprocess is also evaluated independently; bottom IDs are additional attached data. No reference means no parity gate pass. Graph input does not generate B-Rep; test-only upstream extractor validates the checked-in 27-face labeled STEP. Official corpus is external; CI attempts download from author Google Drive, with acquisition failures reported explicitly.
+Report: semantic class precision/recall/F1/IoU (25 classes), recognition count and exact instance localization (24 classes), greedy matched face IoU with unmatched GT counted as zero, pair and bottom scores, original model metrics and logits/decision parity, missing/failed samples. Undefined metrics use null rather than upstream's artificial perfect score for absent classes. The upstream postprocess and ground-truth parser are also evaluated independently; bottom IDs are additional attached data. No reference means no parity gate pass. Graph input does not generate B-Rep; test-only upstream extractor validates the checked-in 27-face labeled STEP. Official corpus is external; CI attempts download from author Google Drive, with acquisition failures reported explicitly.
 
 Peak RSS is Linux process high-water mark including model/input/output, not just tensor size. Synthetic scaling is not CAD accuracy. Drafton adapter not implemented until full held-out parity/coverage is demonstrated.
+
+## Release candidate 0.2.0-rc.1
+
+Versioned model contract: `assets/model-manifest.json`, `SCHEMA_VERSION=1`. Release candidate, not a stable release; no crates.io publishing performed.
+
+- `Model::load_pretrained`: verified exact upstream checkpoint (trusted weights only).
+- `Model::predict`: legacy dense logits, limited to 4096 faces to bound quadratic memory.
+- `Model::predict_features`: whole-graph encoding plus blockwise all-pair decoder and greedy postprocess; returns face IDs, semantic/bottom logits and features, not a dense matrix.
+- `Model::visit_logits`: caller-controlled row block (1..1024) and streaming callback, exact directed logits in source row order. Compute remains quadratic; no graph subdivision or cross-block feature loss.
+- UV and edge messages process fixed-size chunks; no approximate pruning. Default stream block 128.
+- CLI: `aag-infer weights.pth graph.json --features` for linear-size output. Legacy dense CLI unchanged. Custom safetensors are explicitly not the pinned pretrained weights.
+
+CI prepares official 100/1000/all prefix archives in one pass, runs them sequentially and uploads JSON + per-class CSV (24 non-stock classes, both model metrics) immediately per tier. Original label parser output is checked case-by-case. Unknown/wrong label schema still fails. Do not treat label anomalies as repaired annotations. `cargo package` builds local RC artifact; stable release and Drafton integration require the full regression gate.

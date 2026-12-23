@@ -46,29 +46,41 @@ pub fn validate(p: &Predictions) -> Result<()> {
 /// (upstream feature-level script disables its bottom processing).
 pub fn extract(p: &Predictions) -> Result<Vec<Feature>> {
     validate(p)?;
-    let n=p.face_ids.len();
-    let mut used=vec![false;n];
-    let mut out=Vec::new();
-    for i in 0..n {
-        if used[i] {continue;}
-        let mut rows=Vec::new();
-        for j in 0..n {
-            // Equivalent to FP32 sigmoid > .5 except extremely near zero, where
-            // sigmoid can round to .5; compute sigmoid explicitly for parity.
-            if !used[j] && sigmoid_positive(p.instance_logits[i][j]) {
-                used[j]=true; rows.push(j);
-            }
-        }
-        if rows.is_empty() {continue;}
-        let mut sums=[0f32;25];
-        for &j in &rows { for (sum,&v) in sums.iter_mut().zip(&p.semantic_logits[j]) { *sum+=v; } }
-        let class_id=argmax(&sums);
-        if class_id==STOCK {continue;}
-        let mut face_ids:Vec<_>=rows.iter().map(|&j|p.face_ids[j]).collect();
-        let mut bottom_face_ids:Vec<_>=rows.iter().filter(|&&j|sigmoid_positive(p.bottom_logits[j][0])).map(|&j|p.face_ids[j]).collect();
-        face_ids.sort_unstable(); bottom_face_ids.sort_unstable();
-        out.push(Feature{class_id,face_ids,bottom_face_ids});
-    }
-    Ok(out)
+    let mut acc=FeatureAccumulator::new(&p.face_ids,&p.semantic_logits,&p.bottom_logits);
+    for (i,row) in p.instance_logits.iter().enumerate(){acc.push(i,row)?;}
+    Ok(acc.finish())
 }
+
+/// Reusable ordered row consumer: dense and block inference use one algorithm.
+pub(crate) struct FeatureAccumulator<'a>{
+    ids:&'a [u64],semantic:&'a [Vec<f32>],bottom:&'a [Vec<f32>],
+    used:Vec<bool>,out:Vec<Feature>,next:usize,
+}
+impl<'a> FeatureAccumulator<'a>{
+    pub(crate) fn new(ids:&'a [u64],semantic:&'a [Vec<f32>],bottom:&'a [Vec<f32>])->Self{
+        Self{ids,semantic,bottom,used:vec![false;ids.len()],out:Vec::new(),next:0}
+    }
+    pub(crate) fn push(&mut self,i:usize,row:&[f32])->Result<()>{
+        let n=self.ids.len();ensure!(i==self.next && i<n && row.len()==n,"invalid instance row order or shape");
+        ensure!(row.iter().all(|x|x.is_finite()),"nonfinite instance logits");
+        self.next+=1;
+        if self.used[i]{return Ok(());}
+        let mut rows=Vec::new();
+        for (j,&x) in row.iter().enumerate(){
+            if !self.used[j]&&sigmoid_positive(x){ self.used[j]=true;rows.push(j); }
+        }
+        if rows.is_empty(){return Ok(());}
+        let mut sums=[0f32;25];
+        for &j in &rows{for(sum,&v)in sums.iter_mut().zip(&self.semantic[j]){*sum+=v;}}
+        let class_id=argmax(&sums);
+        if class_id==STOCK{return Ok(());}
+        let mut face_ids:Vec<_>=rows.iter().map(|&j|self.ids[j]).collect();
+        let mut bottom_face_ids:Vec<_>=rows.iter().filter(|&&j|sigmoid_positive(self.bottom[j][0])).map(|&j|self.ids[j]).collect();
+        face_ids.sort_unstable();bottom_face_ids.sort_unstable();
+        self.out.push(Feature{class_id,face_ids,bottom_face_ids});
+        Ok(())
+    }
+    pub(crate) fn finish(self)->Vec<Feature>{self.out}
+}
+
 pub fn sigmoid_positive(logit: f32) -> bool { (1.0f32/(1.0+(-logit).exp()))>0.5 }

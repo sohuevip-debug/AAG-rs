@@ -28,3 +28,11 @@ fn p()->Predictions{
     let g=aag_rs::GraphInput::from_upstream_json(&v.to_string(),vec![4,8]).unwrap();
     assert_eq!(g.face_attr[0][0],1.0);assert_eq!(g.edge_attr[1][0],0.0);assert_eq!(g.face_grid[0][150],1.0);
 }
+
+#[test]fn missing_diagonal_preserves_original_matrix_and_row_rule(){
+    let raw=serde_json::json!([["test",{"seg":{"0":1,"1":1,"2":23,"3":24},"inst":[[0,1,0,0],[1,1,0,0],[0,0,0,0],[0,0,0,0]],"bottom":{"0":0,"1":1,"2":0,"3":0}}]]);
+    let l=Labels::parse(&raw.to_string(),"test",&p().face_ids).unwrap();
+    assert_eq!(l.instance[0],vec![0,1,0,0]);assert_eq!(l.instance[2],vec![0,0,0,0]);
+    assert_eq!(l.features.len(),1);assert_eq!(l.features[0].face_ids,vec![20]);
+    assert_eq!(l.audit.missing_diagonal,vec![0,2]);assert_eq!(l.audit.unassigned_nonstock,vec![0,2]);
+}

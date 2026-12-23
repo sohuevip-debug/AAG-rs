@@ -26,7 +26,7 @@ stats=json.loads((root/"aag/attr_stat.json").read_text())
 # Execute only the unchanged upstream postprocessing definitions, not its CLI
 # (which has hard-coded dataset paths and a CUDA-only configuration).
 source=ast.parse((upstream/"engine/inst_test_per_feature_metric.py").read_text())
-nodes=[n for n in source.body if isinstance(n,(ast.FunctionDef,ast.ClassDef)) and n.name in {"FeatureInstance","post_process"}]
+nodes=[n for n in source.body if isinstance(n,(ast.FunctionDef,ast.ClassDef)) and n.name in {"FeatureInstance","post_process","parser_label"}]
 ns={"np":np,"EPS":1e-6}
 exec(compile(ast.Module(body=nodes,type_ignores=[]),"<upstream feature postprocess>","exec"),ns)
 names=pathlib.Path(partition).read_text().splitlines()
@@ -57,7 +57,14 @@ with open(root/"aag/graphs.json","rb") as inp,open(dest,"w") as out,torch.no_gra
         bot=c.sigmoid().reshape(-1)>.5
         feat_rows=[dict(class_id=int(x.name),face_ids=sorted(int(i) for i in x.faces),
                          bottom_face_ids=sorted(int(i) for i in x.faces if bot[int(i)])) for x in feats]
-        out.write(json.dumps(dict(sample=name,prediction=dict(face_ids=list(range(n)),
+        label_id,label=json.loads((root/"labels"/(name+".json")).read_text())[0]
+        assert label_id==name
+        sem=np.array([label["seg"][str(i)] for i in range(n)])
+        bottom=np.array([label["bottom"][str(i)] for i in range(n)])
+        truth=ns["parser_label"]([label["inst"]],sem,bottom)
+        label_rows=[dict(class_id=int(x.name),face_ids=sorted(int(i) for i in x.faces),
+                         bottom_face_ids=sorted(int(i) for i in x.faces if bottom[int(i)]==1)) for x in truth]
+        out.write(json.dumps(dict(sample=name,label_features=label_rows,prediction=dict(face_ids=list(range(n)),
              semantic_logits=a.tolist(),instance_logits=b[0].tolist(),bottom_logits=c.tolist()),features=feat_rows),allow_nan=False)+"\n")
         if len(seen)%100==0: print("reference:",len(seen),flush=True)
 assert seen==selected, f"missing {len(selected-seen)} graphs"

@@ -4,7 +4,14 @@ use anyhow::{ensure, Context, Result};
 use candle_core::{Device, DType, Tensor};
 use std::{collections::HashMap, path::Path};
 use serde::{Serialize, Deserialize};
-use crate::{GraphInput, Statistics};
+use crate::{GraphInput, Statistics, features::{Feature, FeatureAccumulator}};
+use sha1::{Digest,Sha1};
+use std::io::Read;
+pub const MAX_DENSE_FACES:usize=4096;
+pub const MAX_STREAM_FACES:usize=32768;
+pub const DEFAULT_ROW_BLOCK:usize=128;
+const EDGE_BLOCK:usize=4096;
+const UV_BLOCK:usize=256;
 
 pub struct Model { weights: HashMap<String, Tensor> }
 
@@ -17,7 +24,27 @@ pub struct Predictions {
     pub bottom_logits: Vec<Vec<f32>>,
 }
 
+/// Linear-size result for product integration; no N x N logits retained.
+#[derive(Debug,Serialize,Deserialize)]
+pub struct FeaturePredictions {
+    pub schema_version:u32,
+    pub face_ids:Vec<u64>,
+    pub semantic_logits:Vec<Vec<f32>>,
+    pub bottom_logits:Vec<Vec<f32>>,
+    pub features:Vec<Feature>,
+}
+struct Encoded {semantic:Vec<Vec<f32>>,bottom:Vec<Vec<f32>>,q:Tensor,k:Tensor}
+
 impl Model {
+    /// Verify exact upstream Git blob before using trusted pretrained weights.
+    pub fn load_pretrained(path:impl AsRef<Path>)->Result<Self>{
+        let path=path.as_ref();let mut file=std::fs::File::open(path)?;
+        let size=file.metadata()?.len();ensure!(size==1_785_920,"unexpected original checkpoint size {size}");
+        let mut hash=Sha1::new();hash.update(format!("blob {size}\0").as_bytes());
+        let mut buf=[0u8;65536];loop{let n=file.read(&mut buf)?;if n==0{break;}hash.update(&buf[..n]);}
+        let actual=format!("{:x}",hash.finalize());ensure!(actual==crate::CHECKPOINT_GIT_BLOB,"checkpoint Git blob mismatch: {actual}");
+        Self::load_pth(path)
+    }
     /// Only load trusted checkpoints. No Python or pickle execution.
     pub fn load_pth(path: impl AsRef<Path>) -> Result<Self> {
         let pairs = candle_core::pickle::read_all(path)?;
@@ -140,16 +167,18 @@ impl Model {
         if !graph.edge_src.is_empty() {
             let rows = x.to_vec2::<f32>()?;
             let erows = he.to_vec2::<f32>()?;
-            let mut input = Vec::with_capacity(erows.len()*320);
-            for (e,(&src,&dst)) in graph.edge_src.iter().zip(&graph.edge_dst).enumerate() {
-                input.extend_from_slice(&rows[src]); input.extend_from_slice(&rows[dst]); input.extend_from_slice(&erows[e]);
-            }
-            let m = self.linear(&Tensor::from_vec(input,(erows.len(),320),&Device::Cpu)?,&format!("{p}.conv.M"),320,128,true)?.to_vec2::<f32>()?;
-            for (row,&dst) in m.iter().zip(&graph.edge_dst) {
-                degrees[dst] += 1;
-                for (c,&v) in row.iter().enumerate() {
-                    sums[dst*128+c] += v;
-                    maxs[dst*128+c] = maxs[dst*128+c].max(v);
+            for start in (0..erows.len()).step_by(EDGE_BLOCK) {
+                let end=(start+EDGE_BLOCK).min(erows.len());
+                let mut input=Vec::with_capacity((end-start)*320);
+                for e in start..end {
+                    input.extend_from_slice(&rows[graph.edge_src[e]]);
+                    input.extend_from_slice(&rows[graph.edge_dst[e]]);
+                    input.extend_from_slice(&erows[e]);
+                }
+                let messages=self.linear(&Tensor::from_vec(input,(end-start,320),&Device::Cpu)?,&format!("{p}.conv.M"),320,128,true)?.to_vec2::<f32>()?;
+                for (row,&dst) in messages.iter().zip(&graph.edge_dst[start..end]){
+                    degrees[dst]+=1;
+                    for(c,&v)in row.iter().enumerate(){sums[dst*128+c]+=v;maxs[dst*128+c]=maxs[dst*128+c].max(v);}
                 }
             }
         }
@@ -170,16 +199,20 @@ impl Model {
         let y = self.mlp(&self.ln(&h,&format!("{p}.norm2"),128)?,&format!("{p}.mlp"),128,256,128,true,false)?;
         Ok(scale(&h,"res_scale2")?.add(&scale(&y,"layer_scale2")?)?)
     }
-    pub fn predict(&self, graph: &GraphInput, stats: &Statistics) -> Result<Predictions> {
+    fn encode(&self, graph: &GraphInput, stats: &Statistics) -> Result<Encoded> {
         graph.validate()?;
         let n = graph.face_ids.len();
-        ensure!(n <= 4096, "face limit: quadratic instance matrix");
+        ensure!(n <= MAX_STREAM_FACES, "face limit: bounded streaming policy");
         let e = graph.edge_src.len();
         let (fa,ea) = stats.standardize(graph)?;
         let fa = Tensor::from_vec(fa,(n,10),&Device::Cpu)?;
-        let ga = Tensor::from_vec(graph.face_grid.iter().flatten().copied().collect::<Vec<_>>(),(n,7,5,5),&Device::Cpu)?;
         let fa = self.ln(&self.linear(&fa,"node_attr_encoder.0",10,64,true)?,"node_attr_encoder.1",64)?;
-        let grid = self.uv(&ga,n)?;
+        let mut chunks=Vec::new();
+        for rows in graph.face_grid.chunks(UV_BLOCK){
+            let ga=Tensor::from_vec(rows.iter().flatten().copied().collect::<Vec<_>>(),(rows.len(),7,5,5),&Device::Cpu)?;
+            chunks.push(self.uv(&ga,rows.len())?);
+        }
+        let grid=Tensor::cat(&chunks,0)?;
         let mut h = Tensor::cat(&[&fa,&grid],1)?;
         let he = if e == 0 {
             Tensor::zeros((0,64),DType::F32,&Device::Cpu)?
@@ -195,9 +228,35 @@ impl Model {
         let bottom = self.mlp(&feature,"bottom_head",256,64,1,false,true)?.to_vec2::<f32>()?;
         let q = self.mlp(&feature,"inst_head.Wq",256,64,64,true,true)?;
         let k = self.mlp(&feature,"inst_head.Wk",256,64,64,true,true)?;
-        let instance = q.matmul(&k.t()?)?.to_vec2::<f32>()?;
-        ensure!(semantic.iter().flatten().chain(bottom.iter().flatten()).chain(instance.iter().flatten()).all(|v| v.is_finite()), "nonfinite prediction");
-        Ok(Predictions {face_ids: graph.face_ids.clone(), semantic_logits: semantic, instance_logits: instance, bottom_logits: bottom})
+        ensure!(semantic.iter().flatten().chain(bottom.iter().flatten()).all(|x|x.is_finite()),"nonfinite prediction");
+        Ok(Encoded{semantic,bottom,q,k})
+    }
+    /// Backwards-compatible dense API, with explicit quadratic memory cap.
+    pub fn predict(&self,graph:&GraphInput,stats:&Statistics)->Result<Predictions>{
+        ensure!(graph.face_ids.len()<=MAX_DENSE_FACES,"dense output limited to 4096 faces; use predict_features or visit_logits");
+        let Encoded{semantic,bottom,q,k}=self.encode(graph,stats)?;
+        let instance=q.matmul(&k.t()?)?.to_vec2::<f32>()?;
+        ensure!(instance.iter().flatten().all(|x|x.is_finite()),"nonfinite instance logits");
+        Ok(Predictions{face_ids:graph.face_ids.clone(),semantic_logits:semantic,instance_logits:instance,bottom_logits:bottom})
+    }
+    /// Exact global encoder, blockwise directed logits. Callback receives each row
+    /// once in input order. No graph partitioning or lost cross-block adjacency.
+    pub fn visit_logits<F>(&self,graph:&GraphInput,stats:&Statistics,block:usize,mut callback:F)->Result<FeaturePredictions>
+    where F:FnMut(usize,&[f32])->Result<()>{
+        ensure!((1..=1024).contains(&block),"row block must be 1..1024");
+        let Encoded{semantic,bottom,q,k}=self.encode(graph,stats)?;
+        let n=graph.face_ids.len();let kt=k.t()?;
+        let mut acc=FeatureAccumulator::new(&graph.face_ids,&semantic,&bottom);
+        for start in (0..n).step_by(block){
+            let count=block.min(n-start);
+            let rows=q.narrow(0,start,count)?.matmul(&kt)?.to_vec2::<f32>()?;
+            for(offset,row)in rows.iter().enumerate(){acc.push(start+offset,row)?;callback(start+offset,row)?;}
+        }
+        let features=acc.finish();
+        Ok(FeaturePredictions{schema_version:crate::SCHEMA_VERSION,face_ids:graph.face_ids.clone(),semantic_logits:semantic,bottom_logits:bottom,features})
+    }
+    pub fn predict_features(&self,graph:&GraphInput,stats:&Statistics)->Result<FeaturePredictions>{
+        self.visit_logits(graph,stats,DEFAULT_ROW_BLOCK,|_,_|Ok(()))
     }
 }
 fn mish_cpu(x: &Tensor) -> Result<Tensor> {

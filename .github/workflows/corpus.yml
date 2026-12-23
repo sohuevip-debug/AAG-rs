@@ -20,9 +20,18 @@ jobs:
       - name: Isolated process benchmarks (CPU, peak RSS)
         run: |
           mkdir -p reports
-          for n in 128 512 1024 2048 4096; do
-            target/release/aag-bench upstream/weights/weight_on_MFInstseg.pth "$n" | tee -a reports/scaling.jsonl
+          for n in 1024 4096; do
+            target/release/aag-bench upstream/weights/weight_on_MFInstseg.pth "$n" dense | tee -a reports/scaling.jsonl
           done
+          for n in 1024 4096 8192 16384; do
+            target/release/aag-bench upstream/weights/weight_on_MFInstseg.pth "$n" stream | tee -a reports/scaling.jsonl
+          done
+      - name: Package release candidate (local only)
+        run: cargo package --allow-dirty
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aag-rs-crate-0.2.0-rc.1
+          path: target/package/aag-rs-0.2.0-rc.1.crate
       - uses: actions/upload-artifact@v4
         with:
           name: scaling
@@ -98,21 +107,56 @@ jobs:
           pip install torch==2.0.1 torchvision==0.15.2 --index-url https://download.pytorch.org/whl/cpu
           pip install 'numpy<2' dgl==1.1.3 timm==0.9.16 ijson
       - run: cargo build --release --bins
-      - name: Run ordered 100, 1000, all held-out test IDs
+      - name: Prepare original held-out prefixes in one archive scan
+        run: python tests/oracle/prepare_tiers.py mfinstseg upstream/MFInstseg_partition/test.txt heldout
+      - name: Evaluate 100 held-out IDs
+        id: tier100
         run: |
-          mkdir -p reports
-          for tier in 100 1000 all; do
-            python tests/oracle/corpus.py upstream mfinstseg upstream/MFInstseg_partition/test.txt "$tier" reference.jsonl
-            set +e
-            target/release/aag-eval upstream/weights/weight_on_MFInstseg.pth mfinstseg upstream/MFInstseg_partition/test.txt "$tier" "reports/$tier.json" reference.jsonl
-            status=$?
-            set -e
-            python -c 'import json,sys; x=json.load(open(sys.argv[1])); print({k:x[k] for k in ("requested","evaluated","parity","parity_gate_passed")}); print("failures",x["failures"][:5],"missing",x["missing"][:5])' "reports/$tier.json"
-            rm reference.jsonl
-            test "$status" = 0
-          done
+          mkdir -p reports/100
+          python tests/oracle/corpus.py upstream heldout/100 upstream/MFInstseg_partition/test.txt 100 reference.jsonl
+          set +e
+          target/release/aag-eval upstream/weights/weight_on_MFInstseg.pth heldout/100 upstream/MFInstseg_partition/test.txt 100 reports/100/metrics.json reference.jsonl
+          status=$?
+          set -e
+          python -c 'import json; x=json.load(open("reports/100/metrics.json")); print({k:x[k] for k in ("requested","evaluated","parity","parity_gate_passed")}); print("failures",x["failures"][:5],"missing",x["missing"][:5],"label_audits",len(x["label_audits"]));'
+          rm reference.jsonl
+          test "$status" = 0
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && steps.tier100.outcome != 'skipped'
         with:
-          name: official-corpus-reports
-          path: reports/
+          name: mfinstseg-100-report
+          path: reports/100/
+      - name: Evaluate 1000 held-out IDs
+        id: tier1000
+        run: |
+          mkdir -p reports/1000
+          python tests/oracle/corpus.py upstream heldout/1000 upstream/MFInstseg_partition/test.txt 1000 reference.jsonl
+          set +e
+          target/release/aag-eval upstream/weights/weight_on_MFInstseg.pth heldout/1000 upstream/MFInstseg_partition/test.txt 1000 reports/1000/metrics.json reference.jsonl
+          status=$?
+          set -e
+          python -c 'import json; x=json.load(open("reports/1000/metrics.json")); print({k:x[k] for k in ("requested","evaluated","parity","parity_gate_passed")}); print("failures",x["failures"][:5],"missing",x["missing"][:5],"label_audits",len(x["label_audits"]));'
+          rm reference.jsonl
+          test "$status" = 0
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.tier1000.outcome != 'skipped'
+        with:
+          name: mfinstseg-1000-report
+          path: reports/1000/
+      - name: Evaluate all held-out IDs
+        id: tierall
+        run: |
+          mkdir -p reports/all
+          python tests/oracle/corpus.py upstream heldout/all upstream/MFInstseg_partition/test.txt all reference.jsonl
+          set +e
+          target/release/aag-eval upstream/weights/weight_on_MFInstseg.pth heldout/all upstream/MFInstseg_partition/test.txt all reports/all/metrics.json reference.jsonl
+          status=$?
+          set -e
+          python -c 'import json; x=json.load(open("reports/all/metrics.json")); print({k:x[k] for k in ("requested","evaluated","parity","parity_gate_passed")}); print("failures",x["failures"][:5],"missing",x["missing"][:5],"label_audits",len(x["label_audits"]));'
+          rm reference.jsonl
+          test "$status" = 0
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.tierall.outcome != 'skipped'
+        with:
+          name: mfinstseg-all-report
+          path: reports/all/
