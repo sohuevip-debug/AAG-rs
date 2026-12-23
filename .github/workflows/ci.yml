@@ -21,13 +21,13 @@ jobs:
         run: |
           test "$(git hash-object upstream/weights/weight_on_MFInstseg.pth)" = cba2f05c35b83e89c757f7a7797f10de0a821355
           test "$(git hash-object assets/attr_stat.json)" = 4aac723c126ed939d32cfdf6b5f67fc19293d89c
-      - run: cargo test --all-targets
+      - run: cargo test --locked --all-targets
       - name: Original weight smoke
         shell: bash
         run: |
           export AAGNET_CHECKPOINT="$PWD/upstream/weights/weight_on_MFInstseg.pth"
-          cargo test --test checkpoint -- --ignored --nocapture
-      - run: cargo build --release
+          cargo test --locked --test checkpoint -- --ignored --nocapture
+      - run: cargo build --locked --release
   upstream-parity:
     runs-on: ubuntu-latest
     steps:
@@ -46,5 +46,5 @@ jobs:
         run: |
           pip install torch==2.0.1 torchvision==0.15.2 --index-url https://download.pytorch.org/whl/cpu
           pip install 'numpy<2' dgl==1.1.3 timm==0.9.16
-      - run: cargo build --release
+      - run: cargo build --locked --release
       - run: python tests/oracle/compare.py upstream target/release/aag-infer
