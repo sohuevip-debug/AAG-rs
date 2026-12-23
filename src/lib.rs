@@ -1,6 +1,9 @@
 //! CPU-only AAGNet inference, independent of CAD kernels.
 pub mod graph;
 pub mod model;
+pub mod features;
+pub mod dataset;
+pub mod metrics;
 pub use graph::{GraphInput, Statistics};
 pub use model::{Model, Predictions};
 

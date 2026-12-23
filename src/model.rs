@@ -3,12 +3,12 @@
 use anyhow::{ensure, Context, Result};
 use candle_core::{Device, DType, Tensor};
 use std::{collections::HashMap, path::Path};
-use serde::Serialize;
+use serde::{Serialize, Deserialize};
 use crate::{GraphInput, Statistics};
 
 pub struct Model { weights: HashMap<String, Tensor> }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Predictions {
     pub face_ids: Vec<u64>,
     pub semantic_logits: Vec<Vec<f32>>,
